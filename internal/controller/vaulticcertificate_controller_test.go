@@ -73,7 +73,7 @@ func TestVaulticCertificateReconciler_Success(t *testing.T) {
 			Workspace:   "acme",
 			Application: "backend-api",
 			CommonName:  "api.internal",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},
@@ -199,7 +199,7 @@ func TestVaulticCertificateReconciler_UpdateAndRotation(t *testing.T) {
 			Workspace:   "acme",
 			Application: "backend",
 			CommonName:  "api.internal",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},
@@ -253,7 +253,7 @@ func TestVaulticCertificateReconciler_TokenSecretNotFound(t *testing.T) {
 			Workspace:   "acme",
 			Application: "backend",
 			CommonName:  "api.internal",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "non-existent-secret",
 			},
 		},
@@ -308,7 +308,7 @@ func TestVaulticCertificateReconciler_ServerError(t *testing.T) {
 			Workspace:   "acme",
 			Application: "backend",
 			CommonName:  "missing.internal",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},

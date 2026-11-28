@@ -3,6 +3,7 @@ package v1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // VaulticCertificateSpec describes which Vaultic certificate to sync and where to materialize it.
+// +kubebuilder:validation:XValidation:rule="has(self.tokenSecretRef) != has(self.workloadIdentity)",message="set exactly one of tokenSecretRef or workloadIdentity"
 type VaulticCertificateSpec struct {
 	// ServerURL is the Vaultic API base URL, e.g. "https://vaultic.example.com".
 	// +kubebuilder:validation:Pattern=`^https?://\S+$`
@@ -21,7 +22,14 @@ type VaulticCertificateSpec struct {
 	CommonName string `json:"commonName"`
 
 	// TokenSecretRef points at the Kubernetes Secret holding a Vaultic service token.
-	TokenSecretRef SecretKeyRef `json:"tokenSecretRef"`
+	// Exactly one of TokenSecretRef or WorkloadIdentity must be set.
+	// +optional
+	TokenSecretRef *SecretKeyRef `json:"tokenSecretRef,omitempty"`
+
+	// WorkloadIdentity exchanges a ServiceAccount token from this namespace for a short-lived
+	// Vaultic token. Exactly one of TokenSecretRef or WorkloadIdentity must be set.
+	// +optional
+	WorkloadIdentity *WorkloadIdentityAuth `json:"workloadIdentity,omitempty"`
 
 	// TargetSecretName is the native TLS Secret this controller creates/updates. Defaults to the CR name.
 	TargetSecretName string `json:"targetSecretName,omitempty"`

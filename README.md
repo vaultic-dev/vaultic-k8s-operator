@@ -72,19 +72,153 @@ spec:
   refreshIntervalSeconds: 60
 ```
 
-See `config/samples/` for complete examples including token Secret definitions.
+See `config/samples/` for complete examples including token Secret definitions, and
+`config/samples/vaultic_v1_vaulticsecret_workloadidentity.yaml` for workload identity.
+
+## Authentication
+
+Each `VaulticSecret` / `VaulticCertificate` uses exactly one of two methods (the API server rejects
+a CR that sets both or neither):
+
+| Method | Field | Stored in the cluster |
+|---|---|---|
+| Static service token | `spec.tokenSecretRef` | A Vaultic service token in a Secret |
+| Workload identity | `spec.workloadIdentity` | Nothing |
+
+### Static service token
+
+```yaml
+spec:
+  tokenSecretRef:
+    name: vaultic-token   # Secret in the CR's namespace
+    key: token            # default
+```
+
+Create the token with `vaultic tokens create k8s-operator --read-only`.
+
+### Workload identity (no stored token)
+
+The CR names a ServiceAccount **in its own namespace**. On each sync the operator:
+
+1. requests a short-lived token for that ServiceAccount through the Kubernetes TokenRequest API
+   (audience `vaultic`, 600 s by default), kept in memory only;
+2. exchanges it at Vaultic's `POST /auth/workload` for a short-lived Vaultic token, scoped by the
+   matching Vaultic trust rule;
+3. caches the Vaultic token in memory until shortly before it expires (the larger of 60 s or 20%
+   of its lifetime). On a `401` from Vaultic it drops the cached token, exchanges again and retries
+   once.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vaultic-reader
+  namespace: demo-project-production
+  annotations:
+    vaultic.dev/workload-identity: "allowed"   # required opt-in
+---
+apiVersion: vaultic.dev/v1
+kind: VaulticSecret
+metadata:
+  name: backend
+  namespace: demo-project-production
+spec:
+  serverURL: https://vaultic.dev/api
+  workspace: acme
+  project: demo-project
+  environment: production
+  workloadIdentity:
+    provider: home-k3s               # provider slug (or its name, resolved within `workspace`)
+    serviceAccountName: vaultic-reader
+    # audience: vaultic              # default; must match the provider's audience
+    # expirationSeconds: 600         # default; Kubernetes minimum is 600
+  targetSecretName: backend-env
+```
+
+Because each namespace uses its own ServiceAccount, `system:serviceaccount:demo-project-staging:vaultic-reader`
+and `system:serviceaccount:demo-project-production:vaultic-reader` are different subjects, and
+Vaultic trust rules map each namespace to exactly one environment.
+
+Rules enforced by the operator:
+
+- The ServiceAccount must carry the annotation `vaultic.dev/workload-identity: "allowed"`.
+  Without it the CR goes `Ready=False` with reason `TokenRequestFailed`.
+- `serverURL` must be `https://`. For local development only, start the manager with
+  `--allow-insecure-server-url` to permit `http://`.
+
+#### Vaultic-side setup (once per cluster)
+
+Run as a workspace admin, from a directory linked to the workspace:
+
+```bash
+# The cluster's issuer and signing keys
+kubectl get --raw /.well-known/openid-configuration   # "issuer" field
+kubectl get --raw /openid/v1/jwks > jwks.json
+
+# One provider for the cluster. --jwks-file pins (pastes) the JWKS for private clusters whose
+# discovery endpoint the Vaultic server cannot reach.
+vaultic workload-identity create home-k3s --kind kubernetes \
+  --issuer https://kubernetes.default.svc.cluster.local --jwks-file jwks.json
+
+# One rule per namespace -> environment, read-only
+vaultic workload-identity rules add home-k3s demo-project-production \
+  --claim "sub=system:serviceaccount:demo-project-production:vaultic-reader" \
+  -p demo-project -e production --read-only --ttl 15m
+```
+
+`vaultic workload-identity create` prints the provider's slug; use it as `workloadIdentity.provider`.
+Use the issuer value your cluster reports, not the example above.
+
+#### Ready conditions
+
+`kubectl get vaulticsecret -o wide` / `kubectl describe` show why a sync failed:
+
+| Reason | Meaning |
+|---|---|
+| `TokenRequestFailed` | ServiceAccount missing, not annotated, or the operator lacks RBAC |
+| `WorkloadExchangeFailed` | Vaultic refused the exchange; the message has the server code, e.g. `workload_no_matching_rule`, `workload_audience_mismatch`, `workload_jwks_unavailable`, `workload_provider_disabled`, `workload_provider_not_found` |
+| `FetchFailed` | Reading the static token Secret or calling Vaultic's API failed |
+| `ApplyFailed` | Writing the target Secret failed |
+
+#### Signing key rotation (pinned JWKS)
+
+With a pinned JWKS, Vaultic rejects tokens once the cluster's ServiceAccount signing key changes
+(CRs go `Ready=False`, `WorkloadExchangeFailed`) until the new JWKS is uploaded. After rotating
+the cluster's signing key:
+
+```bash
+kubectl get --raw /openid/v1/jwks > jwks.json
+```
+
+then upload it to the existing provider (keeps its slug and trust rules). The provider id is shown
+by `vaultic workload-identity list`; the request needs a workspace admin's bearer token:
+
+```bash
+curl -fsS -X PATCH "$VAULTIC_URL/workspaces/<workspace>/workload-providers/<provider-id>" \
+  -H "authorization: Bearer $VAULTIC_ADMIN_TOKEN" -H "content-type: application/json" \
+  --data "$(jq -n --rawfile jwks jwks.json '{jwksJson: $jwks}')"
+```
+
+#### Security note
+
+The operator's ClusterRole can create tokens for any ServiceAccount (`serviceaccounts/token`
+`create`) and read ServiceAccounts (`get`). Anyone who can create a `VaulticSecret` in a namespace
+can therefore make the operator request a token, with the Vaultic audience only, for a
+ServiceAccount in that namespace. That is no more than they could already do by creating a Pod
+with that ServiceAccount. The annotation opt-in additionally stops a CR from borrowing an
+unrelated ServiceAccount by mistake.
 
 ## What the controllers do
 
 ### VaulticSecret Reconcile
-1. Reads the service token from `spec.tokenSecretRef` (same namespace as the `VaulticSecret`; the token is never stored inline in the CR spec).
+1. Resolves a bearer token: reads `spec.tokenSecretRef` (same namespace as the `VaulticSecret`; the token is never stored inline in the CR spec), or exchanges a ServiceAccount token via `spec.workloadIdentity` (see [Authentication](#authentication)).
 2. Calls `GET /workspaces/:ws/projects/:proj/environments/:env/export` on the Vaultic server — the same fully-resolved key/value map `vaultic export` and `vaultic run` use.
 3. Creates or updates a native `v1.Secret` named `spec.targetSecretName` (defaults to the CR's own name) with that data, owned by the `VaulticSecret` via `OwnerReference` — so deleting the CR garbage-collects the Secret automatically with no finalizers required. Stale keys removed on the Vaultic side are pruned cleanly from the materialized Kubernetes Secret.
 4. Sets a standard `Ready` condition with `ObservedGeneration` and `status.syncedKeyCount` on the CR.
 5. Requeues itself after `spec.refreshIntervalSeconds` (default 60, min 5) — enabling auto-refresh even with zero Kubernetes-side events. On fetch or apply errors, it returns the error so controller-runtime's workqueue rate limiter retries with exponential backoff (fast retry for a transient blip, without hammering Vaultic during a sustained outage).
 
 ### VaulticCertificate Reconcile
-1. Reads the service token from `spec.tokenSecretRef`.
+1. Resolves a bearer token from `spec.tokenSecretRef` or `spec.workloadIdentity`, as above.
 2. Calls `GET /workspaces/:ws/certificate-manager/applications/:app/certificates/:cn/fetch` on the Vaultic server.
 3. Creates or updates a native `kubernetes.io/tls` `v1.Secret` with `tls.crt` (certificate + chain) and `tls.key` (private key), owned by the `VaulticCertificate` via `OwnerReference`.
 4. Sets standard `Ready` condition with `ObservedGeneration` and `status.version` on the CR.
@@ -98,6 +232,13 @@ The manager serves metrics over HTTPS on `:8080` by default, authenticating and 
 scrapers via the Kubernetes API server (`--metrics-secure=false` to fall back to plain HTTP).
 Bind a scraper's ServiceAccount to the `vaultic-operator-metrics-reader` ClusterRole
 (`config/rbac/metrics_reader_role.yaml`) to allow it to read `/metrics`.
+
+Besides the standard controller-runtime metrics, the operator exports:
+
+| Metric | Meaning |
+|---|---|
+| `vaultic_operator_token_exchanges_total{result="success"\|"error"}` | Workload identity exchanges with Vaultic |
+| `vaultic_operator_token_cache_hits_total` | Workload identity tokens served from the in-memory cache |
 
 ## Building & Testing
 
@@ -116,25 +257,59 @@ The live-server integration test (`internal/controller/live_server_test.go`) is 
 never hardcode a real token in that file; it's a live credential and would end up committed to git
 history.
 
+### Live workload identity test
+
+`internal/controller/live_workload_test.go` runs the workload identity flow against a real cluster
+(current kubeconfig) and a running Vaultic server. It is skipped unless
+`VAULTIC_LIVE_WORKLOAD_PROVIDER` is set.
+
+```bash
+kind create cluster --name vaultic
+make install                                          # CRDs
+kubectl get --raw /.well-known/openid-configuration   # note "issuer"
+kubectl get --raw /openid/v1/jwks > jwks.json
+
+vaultic workload-identity create kind-live --kind kubernetes --issuer <issuer> --jwks-file jwks.json
+vaultic workload-identity rules add kind-live live \
+  --claim "sub=system:serviceaccount:vaultic-live:vaultic-reader" -p <project> -e <env> --read-only
+
+VAULTIC_LIVE_WORKLOAD_PROVIDER=<slug printed above> \
+VAULTIC_LIVE_WORKLOAD_SERVER=http://localhost:4000 \
+VAULTIC_LIVE_WORKLOAD_WORKSPACE=<workspace> \
+VAULTIC_LIVE_WORKLOAD_PROJECT=<project> \
+VAULTIC_LIVE_WORKLOAD_ENV=<env> \
+go test ./internal/controller -run LiveWorkloadIdentity -v
+```
+
+The test creates namespace `vaultic-live` (override with `VAULTIC_LIVE_WORKLOAD_NAMESPACE`), an
+annotated `vaultic-reader` ServiceAccount and a `VaulticSecret`, reconciles once, checks that the
+target Secret has keys and that `Ready=True`, then deletes the namespace. The environment needs at
+least one secret.
+
 ## Deploying into a Kubernetes cluster
 
 ### Production (a released, published image)
 
-`config/manager/deployment.yaml`'s checked-in `image:` points at a [released](#releases) GHCR
-tag — bump it to whichever version you want to run before applying.
+Each [GitHub Release](#releases) attaches a rendered `install.yaml` (CRDs, RBAC, namespace and the
+Deployment, with the image set to that release's tag):
 
 ```bash
-# 1. Apply CRDs
-kubectl apply -f config/crd/
+kubectl apply -f https://github.com/vaultic-dev/vaultic-k8s-operator/releases/download/v0.1.0/install.yaml
+```
 
-# 2. RBAC + namespace
-kubectl apply -f config/manager/namespace.yaml
-kubectl apply -f config/rbac/
+Or apply the same set from a checkout with Kustomize. `config/default/kustomization.yaml` pins the
+image tag; bump `newTag` to the version you want:
 
-# 3. Deploy operator (uses the image pinned in config/manager/deployment.yaml)
-kubectl apply -f config/manager/deployment.yaml
+```bash
+kubectl apply -k config/default
+```
 
-# 4. Apply samples
+For GitOps, point a Flux `Kustomization` (or Argo CD Application) at `./config/default` on a
+release tag of this repo.
+
+Then apply your CRs, for example the samples:
+
+```bash
 kubectl apply -f config/samples/vaultic_v1_vaulticsecret.yaml
 kubectl apply -f config/samples/vaultic_v1_vaulticcertificate.yaml
 ```
@@ -177,7 +352,10 @@ make run   # or: go run ./cmd
 - **`spec.serverURL`** is fully controlled by whoever can create these CRs (only validated as a
   well-formed `http(s)://` URL). Anyone with permission to create a `VaulticSecret`/
   `VaulticCertificate` can point it at an arbitrary host, so treat CR-creation RBAC as sensitive,
-  and prefer `https://` server URLs to avoid sending the bearer token in cleartext.
+  and prefer `https://` server URLs to avoid sending the bearer token in cleartext. With
+  `workloadIdentity`, `https://` is required unless the manager runs with
+  `--allow-insecure-server-url`.
+- **Workload identity RBAC**: see the [security note](#security-note) above.
 
 ## Releases
 
@@ -210,7 +388,7 @@ build.
 **Automatic — merge a PR into `main` with the `release` label.** Once tests pass against the
 merge commit, a patch-bumped tag is computed from the latest existing `vX.Y.Z` tag (`v0.1.0` if
 none exist yet) and pushed automatically, then that version is built, published to GHCR, and
-turned into a GitHub Release with generated notes. A PR merged *without* the `release` label
+turned into a GitHub Release with generated notes and an `install.yaml` asset (`make install-yaml`). A PR merged *without* the `release` label
 doesn't release anything — add the label before (or at) merge time to ship that change.
 
 **Manual override — for a deliberate minor/major bump or a prerelease.** Push a `vX.Y.Z` tag
@@ -230,8 +408,7 @@ Local development never touches GHCR: `vaultic/k8s-operator:dev` (built with `ma
 stays a throwaway, unpublished tag loaded directly into a local kind/minikube cluster — see
 [Local development](#local-development-dev-unpublished-no-registry) above.
 
-There's no Helm chart in this repo (plain YAML manifests under `config/`) — the GHCR image is
-consumed by referencing it in `config/manager/deployment.yaml` as shown above.
+There's no Helm chart in this repo (plain YAML manifests and Kustomize under `config/`).
 
 ## Project Layout
 
@@ -242,6 +419,9 @@ api/v1/vaulticcertificate_types.go                 VaulticCertificate CRD Go typ
 api/v1/zz_generated.deepcopy.go                     generated DeepCopy methods
 internal/controller/vaulticsecret_controller.go    VaulticSecret Reconcile loop
 internal/controller/vaulticcertificate_controller.go VaulticCertificate Reconcile loop
+internal/controller/vaultic_client.go              shared Vaultic GET + 401 retry
+internal/auth/                                     token resolution: static Secret or workload identity
+config/default/                                    Kustomize entrypoint: everything to run the operator
 config/crd/                                        CRD manifests
 config/rbac/                                        ServiceAccount, ClusterRole, ClusterRoleBinding(s)
 config/manager/                                    Namespace + Deployment for operator
@@ -249,5 +429,5 @@ config/samples/                                    Example CR and Secret manifes
 Dockerfile                                         multi-stage build -> distroless static image
 Makefile                                            fmt/vet/test/build/docker-build/deploy targets
 .github/workflows/ci.yml                            CI: fmt, vet, build, test, docker build
-.github/workflows/release.yml                       on vX.Y.Z tag push: build + publish to GHCR
+.github/workflows/release.yml                       on vX.Y.Z tag push: build + publish to GHCR, attach install.yaml
 ```

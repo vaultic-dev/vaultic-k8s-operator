@@ -173,6 +173,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # One file with CRDs, RBAC, namespace and the Deployment, image set to this release's tag.
+      # kubectl is preinstalled on GitHub-hosted Ubuntu runners.
+      - name: Render install.yaml
+        run: make install-yaml VERSION="${{ steps.version.outputs.value }}"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -181,4 +186,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ env.RELEASE_SHA }}" \
             --title "${{ steps.version.outputs.value }}" \
-            --generate-notes
+            --generate-notes \
+            dist/install.yaml

@@ -78,7 +78,7 @@ func TestVaulticSecretReconciler_Success(t *testing.T) {
 			Workspace:   "acme",
 			Project:     "backend-api",
 			Environment: "production",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},
@@ -198,7 +198,7 @@ func TestVaulticSecretReconciler_KeyDeletion_StaleKeysRemoved(t *testing.T) {
 			Workspace:   "acme",
 			Project:     "app",
 			Environment: "prod",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},
@@ -260,7 +260,7 @@ func TestVaulticSecretReconciler_CustomTargetSecretNameAndKey(t *testing.T) {
 			Project:          "app",
 			Environment:      "prod",
 			TargetSecretName: "custom-target-secret",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "custom-token-secret",
 				Key:  "auth-token",
 			},
@@ -309,7 +309,7 @@ func TestVaulticSecretReconciler_TokenSecretNotFound(t *testing.T) {
 			Workspace:   "acme",
 			Project:     "app",
 			Environment: "prod",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "non-existent-token-secret",
 			},
 			RefreshIntervalSeconds: 60,
@@ -369,7 +369,7 @@ func TestVaulticSecretReconciler_TokenKeyMissing(t *testing.T) {
 			Workspace:   "acme",
 			Project:     "app",
 			Environment: "prod",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "token-secret",
 				Key:  "token",
 			},
@@ -425,7 +425,7 @@ func TestVaulticSecretReconciler_ServerError(t *testing.T) {
 			Workspace:   "acme",
 			Project:     "app",
 			Environment: "prod",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-token",
 				Key:  "token",
 			},

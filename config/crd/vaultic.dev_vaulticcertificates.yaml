@@ -85,8 +85,9 @@ spec:
                   creates/updates. Defaults to the CR name.
                 type: string
               tokenSecretRef:
-                description: TokenSecretRef points at the Kubernetes Secret holding
-                  a Vaultic service token.
+                description: |-
+                  TokenSecretRef points at the Kubernetes Secret holding a Vaultic service token.
+                  Exactly one of TokenSecretRef or WorkloadIdentity must be set.
                 properties:
                   key:
                     default: token
@@ -99,6 +100,38 @@ spec:
                 required:
                 - name
                 type: object
+              workloadIdentity:
+                description: |-
+                  WorkloadIdentity exchanges a ServiceAccount token from this namespace for a short-lived
+                  Vaultic token. Exactly one of TokenSecretRef or WorkloadIdentity must be set.
+                properties:
+                  audience:
+                    default: vaultic
+                    description: Audience requested for the Kubernetes token. Must
+                      match the provider's audience.
+                    type: string
+                  expirationSeconds:
+                    default: 600
+                    description: ExpirationSeconds for the Kubernetes token (Kubernetes
+                      minimum is 600).
+                    format: int64
+                    minimum: 600
+                    type: integer
+                  provider:
+                    description: |-
+                      Provider is the Vaultic workload identity provider slug (globally unique),
+                      or its name when Workspace is also set.
+                    minLength: 1
+                    type: string
+                  serviceAccountName:
+                    description: ServiceAccountName in the same namespace as this
+                      CR whose token is exchanged.
+                    minLength: 1
+                    type: string
+                required:
+                - provider
+                - serviceAccountName
+                type: object
               workspace:
                 description: Workspace slug.
                 minLength: 1
@@ -107,9 +140,11 @@ spec:
             - application
             - commonName
             - serverURL
-            - tokenSecretRef
             - workspace
             type: object
+            x-kubernetes-validations:
+            - message: set exactly one of tokenSecretRef or workloadIdentity
+              rule: has(self.tokenSecretRef) != has(self.workloadIdentity)
           status:
             description: VaulticCertificateStatus reports the outcome of the most
               recent sync.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -13,13 +12,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	vaulticv1 "github.com/vaultic/k8s-operator/api/v1"
+	"github.com/vaultic/k8s-operator/internal/auth"
 )
 
 // VaulticSecretReconciler materializes each VaulticSecret's referenced Vaultic environment as
@@ -30,6 +29,10 @@ type VaulticSecretReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	HTTPClient *http.Client
+	// Tokens resolves the bearer token for each CR. Defaults to a Resolver built from Client.
+	Tokens auth.TokenSource
+
+	defaultTokens lazyTokens
 }
 
 // +kubebuilder:rbac:groups=vaultic.dev,resources=vaulticsecrets,verbs=get;list;watch;create;update;patch;delete
@@ -37,6 +40,8 @@ type VaulticSecretReconciler struct {
 // +kubebuilder:rbac:groups=vaultic.dev,resources=vaulticsecrets/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 
 func (r *VaulticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -53,7 +58,7 @@ func (r *VaulticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	values, err := r.fetchEnvironment(ctx, req.Namespace, &vs)
 	if err != nil {
 		logger.Error(err, "failed to fetch secrets from Vaultic")
-		if statusErr := r.setReady(ctx, &vs, false, "FetchFailed", err.Error()); statusErr != nil {
+		if statusErr := r.setReady(ctx, &vs, false, auth.Reason(err, "FetchFailed"), err.Error()); statusErr != nil {
 			logger.Error(statusErr, "failed to update VaulticSecret status")
 		}
 		// Return the error (rather than a fixed RequeueAfter) so controller-runtime's
@@ -80,67 +85,35 @@ func (r *VaulticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{RequeueAfter: refreshInterval}, nil
 }
 
-// fetchEnvironment resolves the service token from the referenced Secret and calls Vaultic's
-// environment export endpoint, which returns the fully inheritance- and reference-resolved
-// key/value map for that environment (the same data `vaultic export`/`vaultic run` use) in one request.
+// fetchEnvironment resolves the bearer token (static Secret or workload identity exchange) and
+// calls Vaultic's environment export endpoint, which returns the fully inheritance- and
+// reference-resolved key/value map for that environment (the same data `vaultic export`/`vaultic run`
+// use) in one request. A 401 invalidates the token and retries once.
 func (r *VaulticSecretReconciler) fetchEnvironment(ctx context.Context, namespace string, vs *vaulticv1.VaulticSecret) (map[string]string, error) {
-	tokenSecret := &corev1.Secret{}
-	ref := vs.Spec.TokenSecretRef
-	key := ref.Key
-	if key == "" {
-		key = "token"
+	authReq := auth.Request{
+		Namespace: namespace,
+		ServerURL: vs.Spec.ServerURL,
+		Workspace: vs.Spec.Workspace,
+		SecretRef: vs.Spec.TokenSecretRef,
+		Workload:  vs.Spec.WorkloadIdentity,
 	}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, tokenSecret); err != nil {
-		return nil, fmt.Errorf("reading tokenSecretRef %s/%s: %w", namespace, ref.Name, err)
-	}
-	tokenBytes, ok := tokenSecret.Data[key]
-	if !ok {
-		return nil, fmt.Errorf("secret %s/%s has no key %q", namespace, ref.Name, key)
-	}
-
 	url := fmt.Sprintf(
 		"%s/workspaces/%s/projects/%s/environments/%s/export",
 		strings.TrimRight(vs.Spec.ServerURL, "/"), vs.Spec.Workspace, vs.Spec.Project, vs.Spec.Environment,
 	)
+	tokens := r.defaultTokens.get(r.Tokens, r.Client, r.HTTPClient)
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("authorization", "Bearer "+string(tokenBytes))
-	httpReq.Header.Set("x-vaultic-source", "api")
-
-	httpClient := r.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	res, err := httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("calling vaultic at %s: %w", vs.Spec.ServerURL, err)
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode != http.StatusOK {
-		var errBody struct {
-			Error string `json:"error"`
+	return withTokenRetry(ctx, tokens, authReq, func(token string) (map[string]string, error) {
+		body, err := getVaultic(ctx, r.HTTPClient, vs.Spec.ServerURL, url, token)
+		if err != nil {
+			return nil, err
 		}
-		_ = json.Unmarshal(body, &errBody)
-		msg := errBody.Error
-		if msg == "" {
-			msg = string(body)
+		var values map[string]string
+		if err := json.Unmarshal(body, &values); err != nil {
+			return nil, fmt.Errorf("decoding vaultic response: %w", err)
 		}
-		return nil, fmt.Errorf("vaultic returned HTTP %d: %s", res.StatusCode, msg)
-	}
-
-	var values map[string]string
-	if err := json.Unmarshal(body, &values); err != nil {
-		return nil, fmt.Errorf("decoding vaultic response: %w", err)
-	}
-	return values, nil
+		return values, nil
+	})
 }
 
 // applyTargetSecret creates or updates the native v1.Secret, owned by the VaulticSecret so it's
