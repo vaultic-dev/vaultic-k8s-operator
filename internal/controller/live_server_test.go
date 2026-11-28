@@ -60,7 +60,7 @@ func TestVaulticSecretReconciler_LiveServer(t *testing.T) {
 			Workspace:   "k8s-live-ws",
 			Project:     "k8s-live-proj",
 			Environment: "production",
-			TokenSecretRef: vaulticv1.SecretKeyRef{
+			TokenSecretRef: &vaulticv1.SecretKeyRef{
 				Name: "vaultic-live-token",
 				Key:  "token",
 			},

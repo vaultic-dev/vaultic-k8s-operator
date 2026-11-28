@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -13,19 +12,23 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	vaulticv1 "github.com/vaultic/k8s-operator/api/v1"
+	"github.com/vaultic/k8s-operator/internal/auth"
 )
 
 type VaulticCertificateReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	HTTPClient *http.Client
+	// Tokens resolves the bearer token for each CR. Defaults to a Resolver built from Client.
+	Tokens auth.TokenSource
+
+	defaultTokens lazyTokens
 }
 
 type fetchedCertificate struct {
@@ -41,6 +44,8 @@ type fetchedCertificate struct {
 // +kubebuilder:rbac:groups=vaultic.dev,resources=vaulticcertificates/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts/token,verbs=create
 
 func (r *VaulticCertificateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -54,7 +59,7 @@ func (r *VaulticCertificateReconciler) Reconcile(ctx context.Context, req ctrl.R
 	cert, err := r.fetchCertificate(ctx, req.Namespace, &vc)
 	if err != nil {
 		logger.Error(err, "failed to fetch certificate from Vaultic")
-		if statusErr := r.setCertificateReady(ctx, &vc, false, "FetchFailed", err.Error()); statusErr != nil {
+		if statusErr := r.setCertificateReady(ctx, &vc, false, auth.Reason(err, "FetchFailed"), err.Error()); statusErr != nil {
 			logger.Error(statusErr, "failed to update VaulticCertificate status")
 		}
 		// Return the error so controller-runtime's workqueue rate limiter applies
@@ -79,63 +84,33 @@ func (r *VaulticCertificateReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return ctrl.Result{RequeueAfter: refreshInterval}, nil
 }
 
+// fetchCertificate resolves the bearer token and fetches the certificate. A 401 invalidates the
+// token and retries once.
 func (r *VaulticCertificateReconciler) fetchCertificate(ctx context.Context, namespace string, vc *vaulticv1.VaulticCertificate) (*fetchedCertificate, error) {
-	tokenSecret := &corev1.Secret{}
-	ref := vc.Spec.TokenSecretRef
-	key := ref.Key
-	if key == "" {
-		key = "token"
+	authReq := auth.Request{
+		Namespace: namespace,
+		ServerURL: vc.Spec.ServerURL,
+		Workspace: vc.Spec.Workspace,
+		SecretRef: vc.Spec.TokenSecretRef,
+		Workload:  vc.Spec.WorkloadIdentity,
 	}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, tokenSecret); err != nil {
-		return nil, fmt.Errorf("reading tokenSecretRef %s/%s: %w", namespace, ref.Name, err)
-	}
-	tokenBytes, ok := tokenSecret.Data[key]
-	if !ok {
-		return nil, fmt.Errorf("secret %s/%s has no key %q", namespace, ref.Name, key)
-	}
-
 	url := fmt.Sprintf(
 		"%s/workspaces/%s/certificate-manager/applications/%s/certificates/%s/fetch",
 		strings.TrimRight(vc.Spec.ServerURL, "/"), vc.Spec.Workspace, vc.Spec.Application, vc.Spec.CommonName,
 	)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("authorization", "Bearer "+string(tokenBytes))
-	httpReq.Header.Set("x-vaultic-source", "api")
+	tokens := r.defaultTokens.get(r.Tokens, r.Client, r.HTTPClient)
 
-	httpClient := r.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	res, err := httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("calling vaultic at %s: %w", vc.Spec.ServerURL, err)
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode != http.StatusOK {
-		var errBody struct {
-			Error string `json:"error"`
+	return withTokenRetry(ctx, tokens, authReq, func(token string) (*fetchedCertificate, error) {
+		body, err := getVaultic(ctx, r.HTTPClient, vc.Spec.ServerURL, url, token)
+		if err != nil {
+			return nil, err
 		}
-		_ = json.Unmarshal(body, &errBody)
-		msg := errBody.Error
-		if msg == "" {
-			msg = string(body)
+		var cert fetchedCertificate
+		if err := json.Unmarshal(body, &cert); err != nil {
+			return nil, fmt.Errorf("decoding vaultic response: %w", err)
 		}
-		return nil, fmt.Errorf("vaultic returned HTTP %d: %s", res.StatusCode, msg)
-	}
-
-	var cert fetchedCertificate
-	if err := json.Unmarshal(body, &cert); err != nil {
-		return nil, fmt.Errorf("decoding vaultic response: %w", err)
-	}
-	return &cert, nil
+		return &cert, nil
+	})
 }
 
 func (r *VaulticCertificateReconciler) applyTLSSecret(ctx context.Context, vc *vaulticv1.VaulticCertificate, cert *fetchedCertificate) error {

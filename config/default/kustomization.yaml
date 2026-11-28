@@ -1,0 +1,16 @@
+# Everything needed to run the operator: CRDs, RBAC, namespace and Deployment.
+#
+#   kubectl apply -k config/default
+#
+# Flux can deploy straight from a release tag of this repo by pointing a Kustomization at
+# ./config/default. The image below is pinned by tag; each GitHub Release also attaches a
+# rendered install.yaml with the image set to that release's tag.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../crd
+  - ../rbac
+  - ../manager
+images:
+  - name: ghcr.io/vaultic-dev/vaultic-k8s-operator
+    newTag: v0.1.0

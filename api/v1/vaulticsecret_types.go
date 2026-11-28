@@ -15,7 +15,47 @@ type SecretKeyRef struct {
 	Key string `json:"key,omitempty"`
 }
 
+// WorkloadIdentityAuth exchanges a Kubernetes ServiceAccount token for a short-lived Vaultic token.
+type WorkloadIdentityAuth struct {
+	// Provider is the Vaultic workload identity provider slug (globally unique),
+	// or its name when Workspace is also set.
+	// +kubebuilder:validation:MinLength=1
+	Provider string `json:"provider"`
+
+	// ServiceAccountName in the same namespace as this CR whose token is exchanged.
+	// +kubebuilder:validation:MinLength=1
+	ServiceAccountName string `json:"serviceAccountName"`
+
+	// Audience requested for the Kubernetes token. Must match the provider's audience.
+	// +kubebuilder:default=vaultic
+	// +optional
+	Audience string `json:"audience,omitempty"`
+
+	// ExpirationSeconds for the Kubernetes token (Kubernetes minimum is 600).
+	// +kubebuilder:default=600
+	// +kubebuilder:validation:Minimum=600
+	// +optional
+	ExpirationSeconds int64 `json:"expirationSeconds,omitempty"`
+}
+
+// AudienceOrDefault returns Audience, defaulting to "vaultic".
+func (w *WorkloadIdentityAuth) AudienceOrDefault() string {
+	if w.Audience != "" {
+		return w.Audience
+	}
+	return "vaultic"
+}
+
+// ExpirationSecondsOrDefault returns ExpirationSeconds, defaulting to 600 (the Kubernetes minimum).
+func (w *WorkloadIdentityAuth) ExpirationSecondsOrDefault() int64 {
+	if w.ExpirationSeconds >= 600 {
+		return w.ExpirationSeconds
+	}
+	return 600
+}
+
 // VaulticSecretSpec describes which Vaultic environment to sync and where to materialize it.
+// +kubebuilder:validation:XValidation:rule="has(self.tokenSecretRef) != has(self.workloadIdentity)",message="set exactly one of tokenSecretRef or workloadIdentity"
 type VaulticSecretSpec struct {
 	// ServerURL is the Vaultic API base URL, e.g. "https://vaultic.example.com".
 	// +kubebuilder:validation:Pattern=`^https?://\S+$`
@@ -33,7 +73,14 @@ type VaulticSecretSpec struct {
 
 	// TokenSecretRef points at the Kubernetes Secret holding a Vaultic service token
 	// (read scope is sufficient) — never put the token directly in the spec.
-	TokenSecretRef SecretKeyRef `json:"tokenSecretRef"`
+	// Exactly one of TokenSecretRef or WorkloadIdentity must be set.
+	// +optional
+	TokenSecretRef *SecretKeyRef `json:"tokenSecretRef,omitempty"`
+
+	// WorkloadIdentity exchanges a ServiceAccount token from this namespace for a short-lived
+	// Vaultic token. Exactly one of TokenSecretRef or WorkloadIdentity must be set.
+	// +optional
+	WorkloadIdentity *WorkloadIdentityAuth `json:"workloadIdentity,omitempty"`
 
 	// TargetSecretName is the name of the native v1.Secret this controller creates/updates
 	// with the resolved key/value pairs. Defaults to the VaulticSecret's own name.

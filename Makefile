@@ -23,7 +23,7 @@ build:
 run:
 	go run ./cmd
 
-CONTROLLER_GEN ?= go run sigs.k8s.io/controller-gen/cmd/controller-gen@v0.16.4
+CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.16.5
 
 .PHONY: manifests
 manifests: ## Regenerate CRD YAML and RBAC role.yaml from kubebuilder markers.
@@ -44,11 +44,11 @@ docker-push:
 
 .PHONY: install
 install:
-	kubectl apply -f config/crd/
+	kubectl apply -k config/crd
 
 .PHONY: uninstall
 uninstall:
-	kubectl delete -f config/crd/ --ignore-not-found
+	kubectl delete -k config/crd --ignore-not-found
 
 # config/manager/deployment.yaml's checked-in `image:` is the production default (a GHCR release
 # tag) — substitute $(IMG) at apply time so `make deploy` still defaults to the local :dev image
@@ -57,11 +57,19 @@ uninstall:
 .PHONY: deploy
 deploy:
 	kubectl apply -f config/manager/namespace.yaml
-	kubectl apply -f config/rbac/
+	kubectl apply -k config/rbac
 	sed 's#^\( *image: \).*#\1$(IMG)#' config/manager/deployment.yaml | kubectl apply -f -
+
+# Renders the full install manifest (CRDs, RBAC, namespace, Deployment) for a release.
+# VERSION sets the image tag, e.g. `make install-yaml VERSION=v0.1.0`.
+VERSION ?= v0.1.0
+.PHONY: install-yaml
+install-yaml:
+	mkdir -p dist
+	kubectl kustomize config/default | sed 's#\(ghcr.io/vaultic-dev/vaultic-k8s-operator:\).*#\1$(VERSION)#' > dist/install.yaml
 
 .PHONY: undeploy
 undeploy:
 	kubectl delete -f config/manager/deployment.yaml --ignore-not-found
-	kubectl delete -f config/rbac/ --ignore-not-found
+	kubectl delete -k config/rbac --ignore-not-found
 	kubectl delete -f config/manager/namespace.yaml --ignore-not-found
