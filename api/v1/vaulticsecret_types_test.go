@@ -3,6 +3,7 @@ package v1
 import (
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -88,5 +89,24 @@ func TestVaulticSecret_RefreshIntervalSecondsOrDefault(t *testing.T) {
 				t.Fatalf("expected %d, got %d", tc.expected, got)
 			}
 		})
+	}
+}
+
+func TestVaulticSecret_TargetSecretTypeOrDefault(t *testing.T) {
+	if got := (&VaulticSecret{}).TargetSecretTypeOrDefault(); got != corev1.SecretTypeOpaque {
+		t.Fatalf("expected Opaque when unset, got %q", got)
+	}
+	vs := VaulticSecret{Spec: VaulticSecretSpec{TargetSecretType: corev1.SecretTypeDockerConfigJson}}
+	if got := vs.TargetSecretTypeOrDefault(); got != corev1.SecretTypeDockerConfigJson {
+		t.Fatalf("expected %s, got %q", corev1.SecretTypeDockerConfigJson, got)
+	}
+}
+
+func TestKeyMapping_ToOrDefault(t *testing.T) {
+	if got := (KeyMapping{From: "API_KEY"}).ToOrDefault(); got != "API_KEY" {
+		t.Fatalf("expected From when To is unset, got %q", got)
+	}
+	if got := (KeyMapping{From: "DOCKERCONFIGJSON", To: ".dockerconfigjson"}).ToOrDefault(); got != ".dockerconfigjson" {
+		t.Fatalf("expected To, got %q", got)
 	}
 }

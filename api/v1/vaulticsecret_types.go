@@ -1,6 +1,7 @@
 package v1
 
 import (
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -54,6 +55,27 @@ func (w *WorkloadIdentityAuth) ExpirationSecondsOrDefault() int64 {
 	return 600
 }
 
+// KeyMapping copies one Vaultic key into the target Secret, optionally under another name.
+type KeyMapping struct {
+	// From is the Vaultic key name, e.g. "DOCKERCONFIGJSON".
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	From string `json:"from"`
+	// To is the key in the target Secret's data, e.g. ".dockerconfigjson". Defaults to From.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +optional
+	To string `json:"to,omitempty"`
+}
+
+// ToOrDefault returns To, falling back to From.
+func (k KeyMapping) ToOrDefault() string {
+	if k.To != "" {
+		return k.To
+	}
+	return k.From
+}
+
 // VaulticSecretSpec describes which Vaultic environment to sync and where to materialize it.
 // +kubebuilder:validation:XValidation:rule="has(self.tokenSecretRef) != has(self.workloadIdentity)",message="set exactly one of tokenSecretRef or workloadIdentity"
 type VaulticSecretSpec struct {
@@ -85,6 +107,24 @@ type VaulticSecretSpec struct {
 	// TargetSecretName is the name of the native v1.Secret this controller creates/updates
 	// with the resolved key/value pairs. Defaults to the VaulticSecret's own name.
 	TargetSecretName string `json:"targetSecretName,omitempty"`
+
+	// TargetSecretType is the type of the target Secret. Defaults to "Opaque". With
+	// "kubernetes.io/dockerconfigjson" the synced data must contain a ".dockerconfigjson" key
+	// holding valid JSON (map a Vaultic key to it with Keys). Changing the type of an existing
+	// target Secret deletes and recreates it, since Kubernetes does not allow changing a type.
+	// +kubebuilder:validation:Enum=Opaque;kubernetes.io/dockerconfigjson
+	// +kubebuilder:default=Opaque
+	// +optional
+	TargetSecretType corev1.SecretType `json:"targetSecretType,omitempty"`
+
+	// Keys, when set, syncs only the listed Vaultic keys, each written under its "to" name.
+	// When unset, every key of the environment is synced under its own name.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=100
+	// +kubebuilder:validation:XValidation:rule="self.all(a, self.exists_one(b, (has(b.to) ? b.to : b.from) == (has(a.to) ? a.to : a.from)))",message="each target key (to, or from when to is unset) must be unique"
+	// +listType=atomic
+	// +optional
+	Keys []KeyMapping `json:"keys,omitempty"`
 
 	// RefreshIntervalSeconds controls how often the controller re-polls Vaultic and refreshes
 	// the target Secret, even with no incoming Kubernetes events. Defaults to 60.
@@ -144,6 +184,14 @@ func (v *VaulticSecret) TargetSecretNameOrDefault() string {
 		return v.Spec.TargetSecretName
 	}
 	return v.Name
+}
+
+// TargetSecretTypeOrDefault returns spec.TargetSecretType, defaulting to Opaque.
+func (v *VaulticSecret) TargetSecretTypeOrDefault() corev1.SecretType {
+	if v.Spec.TargetSecretType != "" {
+		return v.Spec.TargetSecretType
+	}
+	return corev1.SecretTypeOpaque
 }
 
 // RefreshIntervalSecondsOrDefault returns spec.RefreshIntervalSeconds, defaulting to 60 (minimum 5).
