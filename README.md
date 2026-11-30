@@ -1,7 +1,7 @@
 # k8s-operator (Vaultic)
 
-A Kubernetes operator that materializes Vaultic environments as native `v1.Secret` resources (`Opaque`)
-and Vaultic certificates as `kubernetes.io/tls` Secrets, refreshed automatically on an interval.
+A Kubernetes operator that materializes Vaultic environments as native `v1.Secret` resources (`Opaque`,
+or `kubernetes.io/dockerconfigjson` for image pull secrets) and Vaultic certificates as `kubernetes.io/tls` Secrets, refreshed automatically on an interval.
 
 Built with [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime), following
 standard kubebuilder project conventions (`controller-gen` is used for CRD YAML and `DeepCopyObject`
@@ -30,7 +30,8 @@ returns 404 for any other value.
 
 ### 1. `VaulticSecret` (Secrets Manager)
 
-Materializes fully resolved environment secrets (inheritance + `${...}` references) as an `Opaque` Kubernetes `Secret`:
+Materializes fully resolved environment secrets (inheritance + `${...}` references) as an `Opaque` Kubernetes `Secret`
+(or a `kubernetes.io/dockerconfigjson` one, see [Image pull secrets](#image-pull-secrets)):
 
 ```yaml
 apiVersion: vaultic.dev/v1
@@ -47,7 +48,34 @@ spec:
     key: token
   targetSecretName: backend-api-production   # the v1.Secret this controller creates/updates
   refreshIntervalSeconds: 60
+  # targetSecretType: Opaque                 # default; or kubernetes.io/dockerconfigjson
+  # keys:                                    # optional: sync only these keys, renamed
+  #   - from: DATABASE_URL                   # Vaultic key
+  #     to: database-url                     # key in the Secret (defaults to `from`)
 ```
+
+#### Image pull secrets
+
+Set `targetSecretType: kubernetes.io/dockerconfigjson` and map the Vaultic key holding the docker
+config JSON to `.dockerconfigjson` with `keys`:
+
+```yaml
+spec:
+  # serverURL, workspace, project, environment, auth as above
+  targetSecretName: ghcr-pull
+  targetSecretType: kubernetes.io/dockerconfigjson
+  keys:
+    - from: DOCKERCONFIGJSON
+      to: .dockerconfigjson
+```
+
+Then reference `ghcr-pull` in the Pod's `imagePullSecrets`. When `keys` is set, only the listed
+keys are synced. The data must contain `.dockerconfigjson` with valid JSON, otherwise the CR goes
+`Ready=False` and the Secret is not touched. Changing `targetSecretType` on an existing CR deletes
+and recreates the target Secret (Kubernetes cannot change a Secret's type), only if the
+`VaulticSecret` owns it. Full walkthrough with a private GHCR image:
+[docs/image-pull-secrets.md](docs/image-pull-secrets.md); sample:
+`config/samples/vaultic_v1_vaulticsecret_dockerconfigjson.yaml`.
 
 ### 2. `VaulticCertificate` (Certificate Manager)
 
@@ -179,6 +207,7 @@ Use the issuer value your cluster reports, not the example above.
 | `WorkloadExchangeFailed` | Vaultic refused the exchange; the message has the server code, e.g. `workload_no_matching_rule`, `workload_audience_mismatch`, `workload_jwks_unavailable`, `workload_provider_disabled`, `workload_provider_not_found` |
 | `FetchFailed` | Reading the static token Secret or calling Vaultic's API failed |
 | `ApplyFailed` | Writing the target Secret failed |
+| `KeyNotFound`, `InvalidKeyMapping`, `MissingDockerConfigJSON`, `InvalidDockerConfigJSON`, `SecretTypeMismatch` | `keys` / `targetSecretType` problems, see [docs/image-pull-secrets.md](docs/image-pull-secrets.md#ready-condition-reasons) |
 
 #### Signing key rotation (pinned JWKS)
 
@@ -213,9 +242,10 @@ unrelated ServiceAccount by mistake.
 ### VaulticSecret Reconcile
 1. Resolves a bearer token: reads `spec.tokenSecretRef` (same namespace as the `VaulticSecret`; the token is never stored inline in the CR spec), or exchanges a ServiceAccount token via `spec.workloadIdentity` (see [Authentication](#authentication)).
 2. Calls `GET /workspaces/:ws/projects/:proj/environments/:env/export` on the Vaultic server — the same fully-resolved key/value map `vaultic export` and `vaultic run` use.
-3. Creates or updates a native `v1.Secret` named `spec.targetSecretName` (defaults to the CR's own name) with that data, owned by the `VaulticSecret` via `OwnerReference` — so deleting the CR garbage-collects the Secret automatically with no finalizers required. Stale keys removed on the Vaultic side are pruned cleanly from the materialized Kubernetes Secret.
-4. Sets a standard `Ready` condition with `ObservedGeneration` and `status.syncedKeyCount` on the CR.
-5. Requeues itself after `spec.refreshIntervalSeconds` (default 60, min 5) — enabling auto-refresh even with zero Kubernetes-side events. On fetch or apply errors, it returns the error so controller-runtime's workqueue rate limiter retries with exponential backoff (fast retry for a transient blip, without hammering Vaultic during a sustained outage).
+3. Selects and renames keys per `spec.keys` (all keys when unset) and checks the result against `spec.targetSecretType` (`.dockerconfigjson` with valid JSON for `kubernetes.io/dockerconfigjson`); on a problem it sets `Ready=False`, leaves the Secret untouched and retries at the next refresh.
+4. Creates or updates a native `v1.Secret` of type `spec.targetSecretType` (default `Opaque`) named `spec.targetSecretName` (defaults to the CR's own name) with that data, owned by the `VaulticSecret` via `OwnerReference` — so deleting the CR garbage-collects the Secret automatically with no finalizers required. Stale keys removed on the Vaultic side are pruned cleanly from the materialized Kubernetes Secret. If an owned Secret exists with another type, it is deleted and recreated, since Kubernetes cannot change a Secret's type.
+5. Sets a standard `Ready` condition with `ObservedGeneration` and `status.syncedKeyCount` on the CR.
+6. Requeues itself after `spec.refreshIntervalSeconds` (default 60, min 5) — enabling auto-refresh even with zero Kubernetes-side events. On fetch or apply errors, it returns the error so controller-runtime's workqueue rate limiter retries with exponential backoff (fast retry for a transient blip, without hammering Vaultic during a sustained outage).
 
 ### VaulticCertificate Reconcile
 1. Resolves a bearer token from `spec.tokenSecretRef` or `spec.workloadIdentity`, as above.
@@ -294,7 +324,7 @@ Each [GitHub Release](#releases) attaches a rendered `install.yaml` (CRDs, RBAC,
 Deployment, with the image set to that release's tag):
 
 ```bash
-kubectl apply -f https://github.com/vaultic-dev/vaultic-k8s-operator/releases/download/v0.1.0/install.yaml
+kubectl apply -f https://github.com/vaultic-dev/vaultic-k8s-operator/releases/download/v0.2.0/install.yaml
 ```
 
 Or apply the same set from a checkout with Kustomize. `config/default/kustomization.yaml` pins the
@@ -319,7 +349,7 @@ kubectl apply -f config/samples/vaultic_v1_vaulticcertificate.yaml
 file's checked-in image, so pass `IMG` explicitly for a production deploy through `make`:
 
 ```bash
-IMG=ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.1.0 make deploy
+IMG=ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.0 make deploy
 ```
 
 ### Local development (`:dev`, unpublished, no registry)
@@ -366,7 +396,7 @@ ghcr.io/vaultic-dev/vaultic-k8s-operator:<version>
 ```
 
 ```bash
-docker pull ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.1.0
+docker pull ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.0
 ```
 
 Each release publishes three tags built from the same image:
@@ -426,6 +456,7 @@ config/crd/                                        CRD manifests
 config/rbac/                                        ServiceAccount, ClusterRole, ClusterRoleBinding(s)
 config/manager/                                    Namespace + Deployment for operator
 config/samples/                                    Example CR and Secret manifests
+docs/                                              feature docs (image pull secrets, workload identity plan)
 Dockerfile                                         multi-stage build -> distroless static image
 Makefile                                            fmt/vet/test/build/docker-build/deploy targets
 .github/workflows/ci.yml                            CI: fmt, vet, build, test, docker build

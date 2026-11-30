@@ -31,7 +31,7 @@ spec:
           # `vaultic/k8s-operator:dev` locally (`make docker-build`), load it into your cluster
           # (kind load docker-image / minikube image load), and deploy with
           # `make deploy` (defaults IMG to that local :dev tag — see Makefile/README).
-          image: ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.1.0
+          image: ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.0
           imagePullPolicy: IfNotPresent
           args:
             - --health-probe-bind-address=:8081

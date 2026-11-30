@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -67,18 +69,40 @@ func (r *VaulticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	if err := r.applyTargetSecret(ctx, &vs, values); err != nil {
+	data, err := buildTargetData(&vs, values)
+	if err != nil {
+		// The spec or the Vaultic data needs fixing; the target Secret is left untouched and the
+		// next refresh picks up a fix made on the Vaultic side. No error return: retrying sooner
+		// with backoff cannot help.
+		var invalid *invalidDataError
+		reason := "InvalidData"
+		if errors.As(err, &invalid) {
+			reason = invalid.reason
+		}
+		logger.Info("target Secret data is invalid, not syncing", "reason", reason, "message", err.Error())
+		if statusErr := r.setReady(ctx, &vs, false, reason, err.Error()); statusErr != nil {
+			logger.Error(statusErr, "failed to update VaulticSecret status")
+		}
+		return ctrl.Result{RequeueAfter: refreshInterval}, nil
+	}
+
+	if err := r.applyTargetSecret(ctx, &vs, data); err != nil {
 		logger.Error(err, "failed to apply target Secret")
-		if statusErr := r.setReady(ctx, &vs, false, "ApplyFailed", err.Error()); statusErr != nil {
+		reason := "ApplyFailed"
+		var mismatch *typeMismatchError
+		if errors.As(err, &mismatch) {
+			reason = "SecretTypeMismatch"
+		}
+		if statusErr := r.setReady(ctx, &vs, false, reason, err.Error()); statusErr != nil {
 			logger.Error(statusErr, "failed to update VaulticSecret status")
 		}
 		return ctrl.Result{}, err
 	}
 
-	vs.Status.SyncedKeyCount = int32(len(values))
+	vs.Status.SyncedKeyCount = int32(len(data))
 	now := metav1.Now()
 	vs.Status.LastSyncTime = &now
-	if err := r.setReady(ctx, &vs, true, "Synced", fmt.Sprintf("synced %d key(s)", len(values))); err != nil {
+	if err := r.setReady(ctx, &vs, true, "Synced", fmt.Sprintf("synced %d key(s)", len(data))); err != nil {
 		logger.Error(err, "failed to update VaulticSecret status")
 	}
 
@@ -116,33 +140,132 @@ func (r *VaulticSecretReconciler) fetchEnvironment(ctx context.Context, namespac
 	})
 }
 
-// applyTargetSecret creates or updates the native v1.Secret, owned by the VaulticSecret so it's
-// garbage-collected automatically when the VaulticSecret is deleted.
-func (r *VaulticSecretReconciler) applyTargetSecret(ctx context.Context, vs *vaulticv1.VaulticSecret, values map[string]string) error {
-	target := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      vs.TargetSecretNameOrDefault(),
-			Namespace: vs.Namespace,
-		},
-	}
+// invalidDataError means the spec and the fetched Vaultic values cannot produce a valid target
+// Secret; reason becomes the Ready condition's reason.
+type invalidDataError struct {
+	reason  string
+	message string
+}
 
-	data := make(map[string][]byte, len(values))
-	for k, v := range values {
-		data[k] = []byte(v)
-	}
+func (e *invalidDataError) Error() string { return e.message }
 
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, target, func() error {
-		if target.CreationTimestamp.IsZero() {
-			target.Type = corev1.SecretTypeOpaque
+// typeMismatchError means an existing target Secret has another type and is not controlled by
+// this VaulticSecret, so the operator will not delete it to recreate it.
+type typeMismatchError struct {
+	name     string
+	existing corev1.SecretType
+	want     corev1.SecretType
+}
+
+func (e *typeMismatchError) Error() string {
+	return fmt.Sprintf("Secret %q exists with type %q, want %q, and is not owned by this VaulticSecret; delete it to let the operator recreate it",
+		e.name, e.existing, e.want)
+}
+
+// buildTargetData selects and renames the Vaultic values per spec.keys (all keys under their own
+// names when unset) and checks the result against spec.targetSecretType.
+func buildTargetData(vs *vaulticv1.VaulticSecret, values map[string]string) (map[string][]byte, error) {
+	var data map[string][]byte
+	if len(vs.Spec.Keys) == 0 {
+		data = make(map[string][]byte, len(values))
+		for k, v := range values {
+			data[k] = []byte(v)
 		}
+	} else {
+		data = make(map[string][]byte, len(vs.Spec.Keys))
+		var missing []string
+		for _, m := range vs.Spec.Keys {
+			to := m.ToOrDefault()
+			if _, dup := data[to]; dup {
+				return nil, &invalidDataError{"InvalidKeyMapping", fmt.Sprintf("target key %q is mapped more than once in spec.keys", to)}
+			}
+			v, ok := values[m.From]
+			if !ok {
+				missing = append(missing, m.From)
+				continue
+			}
+			data[to] = []byte(v)
+		}
+		if len(missing) > 0 {
+			return nil, &invalidDataError{"KeyNotFound", fmt.Sprintf("key(s) %s listed in spec.keys not found in Vaultic environment %s/%s",
+				strings.Join(missing, ", "), vs.Spec.Project, vs.Spec.Environment)}
+		}
+	}
+
+	switch t := vs.TargetSecretTypeOrDefault(); t {
+	case corev1.SecretTypeOpaque:
+	case corev1.SecretTypeDockerConfigJson:
+		raw, ok := data[corev1.DockerConfigJsonKey]
+		if !ok {
+			return nil, &invalidDataError{"MissingDockerConfigJSON", fmt.Sprintf("type %s requires the key %q; map a Vaultic key to it with spec.keys", t, corev1.DockerConfigJsonKey)}
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, &invalidDataError{"InvalidDockerConfigJSON", fmt.Sprintf("key %q is not a valid JSON object", corev1.DockerConfigJsonKey)}
+		}
+	default:
+		return nil, &invalidDataError{"UnsupportedSecretType", fmt.Sprintf("unsupported targetSecretType %q", t)}
+	}
+	return data, nil
+}
+
+// applyTargetSecret creates or updates the native v1.Secret, owned by the VaulticSecret so it's
+// garbage-collected automatically when the VaulticSecret is deleted. Kubernetes does not allow
+// changing a Secret's type, so an existing owned Secret of another type is deleted and recreated.
+func (r *VaulticSecretReconciler) applyTargetSecret(ctx context.Context, vs *vaulticv1.VaulticSecret, data map[string][]byte) error {
+	name := vs.TargetSecretNameOrDefault()
+	wantType := vs.TargetSecretTypeOrDefault()
+
+	var existing corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: vs.Namespace, Name: name}, &existing)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	case secretTypeOrOpaque(existing.Type) != wantType:
+		if !metav1.IsControlledBy(&existing, vs) {
+			return &typeMismatchError{name: name, existing: secretTypeOrOpaque(existing.Type), want: wantType}
+		}
+		log.FromContext(ctx).Info("recreating target Secret to change its type",
+			"secret", name, "from", secretTypeOrOpaque(existing.Type), "to", wantType)
+		// Preconditions make sure only the exact Secret inspected above is deleted.
+		if err := r.Delete(ctx, &existing, client.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting Secret %q to change its type: %w", name, err)
+		}
+		target := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: vs.Namespace},
+			Type:       wantType,
+			Data:       data,
+		}
+		if err := controllerutil.SetControllerReference(vs, target, r.Scheme); err != nil {
+			return err
+		}
+		if err := r.Create(ctx, target); err != nil {
+			return fmt.Errorf("recreating Secret %q with type %s: %w", name, wantType, err)
+		}
+		return nil
+	}
+
+	target := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: vs.Namespace},
+	}
+	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, target, func() error {
+		// Always set: on a stale cache read the API server rejects a type change instead of
+		// silently keeping the old type.
+		target.Type = wantType
 		target.Data = data
 		target.StringData = nil
 		return controllerutil.SetControllerReference(vs, target, r.Scheme)
 	})
-	if err != nil {
-		return err
+	return err
+}
+
+// secretTypeOrOpaque maps an empty type (the API server's default) to Opaque.
+func secretTypeOrOpaque(t corev1.SecretType) corev1.SecretType {
+	if t == "" {
+		return corev1.SecretTypeOpaque
 	}
-	return nil
+	return t
 }
 
 // setReady updates the VaulticSecret's status subresource; NotFound (CR deleted mid-reconcile)
