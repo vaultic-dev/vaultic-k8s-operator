@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -310,7 +311,11 @@ func setCondition(conditions *[]metav1.Condition, next metav1.Condition) {
 
 func (r *VaulticSecretReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&vaulticv1.VaulticSecret{}).
+		// Only spec changes (generation bumps) trigger a reconcile from the CR itself. Without
+		// this, every status write (lastSyncTime, Ready message) fires an update event that
+		// immediately re-queues the object, bypassing both RequeueAfter and the error backoff,
+		// so each CR hot-loops against the Vaultic API and trips its rate limit.
+		For(&vaulticv1.VaulticSecret{}, builder.WithPredicates(specChangedPredicate())).
 		Owns(&corev1.Secret{}).
 		Complete(r)
 }

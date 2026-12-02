@@ -324,7 +324,7 @@ Each [GitHub Release](#releases) attaches a rendered `install.yaml` (CRDs, RBAC,
 Deployment, with the image set to that release's tag):
 
 ```bash
-kubectl apply -f https://github.com/vaultic-dev/vaultic-k8s-operator/releases/download/v0.2.0/install.yaml
+kubectl apply -f https://github.com/vaultic-dev/vaultic-k8s-operator/releases/download/v0.2.1/install.yaml
 ```
 
 Or apply the same set from a checkout with Kustomize. `config/default/kustomization.yaml` pins the
@@ -349,7 +349,7 @@ kubectl apply -f config/samples/vaultic_v1_vaulticcertificate.yaml
 file's checked-in image, so pass `IMG` explicitly for a production deploy through `make`:
 
 ```bash
-IMG=ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.0 make deploy
+IMG=ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.1 make deploy
 ```
 
 ### Local development (`:dev`, unpublished, no registry)
@@ -396,7 +396,7 @@ ghcr.io/vaultic-dev/vaultic-k8s-operator:<version>
 ```
 
 ```bash
-docker pull ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.0
+docker pull ghcr.io/vaultic-dev/vaultic-k8s-operator:v0.2.1
 ```
 
 Each release publishes three tags built from the same image:
