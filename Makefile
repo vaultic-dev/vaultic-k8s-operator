@@ -61,8 +61,8 @@ deploy:
 	sed 's#^\( *image: \).*#\1$(IMG)#' config/manager/deployment.yaml | kubectl apply -f -
 
 # Renders the full install manifest (CRDs, RBAC, namespace, Deployment) for a release.
-# VERSION sets the image tag, e.g. `make install-yaml VERSION=v0.2.0`.
-VERSION ?= v0.2.0
+# VERSION sets the image tag, e.g. `make install-yaml VERSION=v0.2.1`.
+VERSION ?= v0.2.1
 .PHONY: install-yaml
 install-yaml:
 	mkdir -p dist
