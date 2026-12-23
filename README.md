@@ -48,11 +48,25 @@ spec:
     key: token
   targetSecretName: backend-api-production   # the v1.Secret this controller creates/updates
   refreshIntervalSeconds: 60
+  # path: /db                                # optional: a folder instead of the root folder
+  # recursive: true                          # also every folder below it
+  # flatten: prefix                          # HOST in /db becomes DB__HOST
   # targetSecretType: Opaque                 # default; or kubernetes.io/dockerconfigjson
   # keys:                                    # optional: sync only these keys, renamed
   #   - from: DATABASE_URL                   # Vaultic key
   #     to: database-url                     # key in the Secret (defaults to `from`)
 ```
+
+#### Folders
+
+By default only the environment's root folder is synced. `path` picks another folder and `recursive`
+adds the ones below it. The same key in two folders then fails the sync, unless `flatten: prefix` puts
+the folder in the name. `keys[].from` also accepts a full name such as `/db/HOST`, whatever `path` is,
+and writes it as `HOST` unless `to` is set.
+
+A missing folder or a collision sets `Ready=False` (`FetchFailed`) and leaves the Secret untouched.
+Folders need a Vaultic server that supports them: an older one ignores these fields and returns the
+root folder.
 
 #### Image pull secrets
 
@@ -241,7 +255,7 @@ unrelated ServiceAccount by mistake.
 
 ### VaulticSecret Reconcile
 1. Resolves a bearer token: reads `spec.tokenSecretRef` (same namespace as the `VaulticSecret`; the token is never stored inline in the CR spec), or exchanges a ServiceAccount token via `spec.workloadIdentity` (see [Authentication](#authentication)).
-2. Calls `GET /workspaces/:ws/projects/:proj/environments/:env/export` on the Vaultic server — the same fully-resolved key/value map `vaultic export` and `vaultic run` use.
+2. Calls `GET /workspaces/:ws/projects/:proj/environments/:env/export` on the Vaultic server (for `spec.path`, plus once per folder named in `spec.keys`) — the same fully-resolved key/value map `vaultic export` and `vaultic run` use.
 3. Selects and renames keys per `spec.keys` (all keys when unset) and checks the result against `spec.targetSecretType` (`.dockerconfigjson` with valid JSON for `kubernetes.io/dockerconfigjson`); on a problem it sets `Ready=False`, leaves the Secret untouched and retries at the next refresh.
 4. Creates or updates a native `v1.Secret` of type `spec.targetSecretType` (default `Opaque`) named `spec.targetSecretName` (defaults to the CR's own name) with that data, owned by the `VaulticSecret` via `OwnerReference` — so deleting the CR garbage-collects the Secret automatically with no finalizers required. Stale keys removed on the Vaultic side are pruned cleanly from the materialized Kubernetes Secret. If an owned Secret exists with another type, it is deleted and recreated, since Kubernetes cannot change a Secret's type.
 5. Sets a standard `Ready` condition with `ObservedGeneration` and `status.syncedKeyCount` on the CR.

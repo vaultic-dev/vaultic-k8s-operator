@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -110,10 +111,54 @@ func (r *VaulticSecretReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{RequeueAfter: refreshInterval}, nil
 }
 
+// fetchQueries lists the export requests a VaulticSecret needs: spec.path, unless spec.keys only
+// names keys by absolute path, plus one per folder such keys are in. Results of the latter are
+// keyed by prefix + key ("/db/HOST").
+func fetchQueries(vs *vaulticv1.VaulticSecret) []exportQuery {
+	var queries []exportQuery
+	needsPath := len(vs.Spec.Keys) == 0
+	folders := map[string]bool{}
+	for _, m := range vs.Spec.Keys {
+		folder, _, absolute := m.Folder()
+		if !absolute {
+			needsPath = true
+			continue
+		}
+		if folders[folder] {
+			continue
+		}
+		folders[folder] = true
+		queries = append(queries, exportQuery{
+			params: url.Values{"path": {folder}},
+			prefix: strings.TrimSuffix(folder, "/") + "/",
+		})
+	}
+	if needsPath {
+		// Only what is set, so a VaulticSecret without folders sends the request it always did.
+		params := url.Values{}
+		if vs.Spec.Path != "" {
+			params.Set("path", vs.Spec.Path)
+		}
+		if vs.Spec.Recursive {
+			params.Set("recursive", "true")
+		}
+		if vs.Spec.Flatten != "" {
+			params.Set("flatten", vs.Spec.Flatten)
+		}
+		queries = append(queries, exportQuery{params: params})
+	}
+	return queries
+}
+
+type exportQuery struct {
+	params url.Values
+	prefix string
+}
+
 // fetchEnvironment resolves the bearer token (static Secret or workload identity exchange) and
 // calls Vaultic's environment export endpoint, which returns the fully inheritance- and
 // reference-resolved key/value map for that environment (the same data `vaultic export`/`vaultic run`
-// use) in one request. A 401 invalidates the token and retries once.
+// use), one request per fetchQueries entry. A 401 invalidates the token and retries once.
 func (r *VaulticSecretReconciler) fetchEnvironment(ctx context.Context, namespace string, vs *vaulticv1.VaulticSecret) (map[string]string, error) {
 	authReq := auth.Request{
 		Namespace: namespace,
@@ -122,22 +167,32 @@ func (r *VaulticSecretReconciler) fetchEnvironment(ctx context.Context, namespac
 		SecretRef: vs.Spec.TokenSecretRef,
 		Workload:  vs.Spec.WorkloadIdentity,
 	}
-	url := fmt.Sprintf(
+	exportURL := fmt.Sprintf(
 		"%s/workspaces/%s/projects/%s/environments/%s/export",
 		strings.TrimRight(vs.Spec.ServerURL, "/"), vs.Spec.Workspace, vs.Spec.Project, vs.Spec.Environment,
 	)
 	tokens := r.defaultTokens.get(r.Tokens, r.Client, r.HTTPClient)
 
 	return withTokenRetry(ctx, tokens, authReq, func(token string) (map[string]string, error) {
-		body, err := getVaultic(ctx, r.HTTPClient, vs.Spec.ServerURL, url, token)
-		if err != nil {
-			return nil, err
+		all := map[string]string{}
+		for _, q := range fetchQueries(vs) {
+			target := exportURL
+			if len(q.params) > 0 {
+				target += "?" + q.params.Encode()
+			}
+			body, err := getVaultic(ctx, r.HTTPClient, vs.Spec.ServerURL, target, token)
+			if err != nil {
+				return nil, err
+			}
+			var values map[string]string
+			if err := json.Unmarshal(body, &values); err != nil {
+				return nil, fmt.Errorf("decoding vaultic response: %w", err)
+			}
+			for k, v := range values {
+				all[q.prefix+k] = v
+			}
 		}
-		var values map[string]string
-		if err := json.Unmarshal(body, &values); err != nil {
-			return nil, fmt.Errorf("decoding vaultic response: %w", err)
-		}
-		return values, nil
+		return all, nil
 	})
 }
 

@@ -109,4 +109,25 @@ func TestKeyMapping_ToOrDefault(t *testing.T) {
 	if got := (KeyMapping{From: "DOCKERCONFIGJSON", To: ".dockerconfigjson"}).ToOrDefault(); got != ".dockerconfigjson" {
 		t.Fatalf("expected To, got %q", got)
 	}
+	if got := (KeyMapping{From: "/db/HOST"}).ToOrDefault(); got != "HOST" {
+		t.Fatalf("expected the key without its folder, got %q", got)
+	}
+}
+
+func TestKeyMapping_Folder(t *testing.T) {
+	tests := []struct {
+		from, folder, key string
+		absolute          bool
+	}{
+		{"HOST", "", "HOST", false},
+		{"/HOST", "/", "HOST", true},
+		{"/db/HOST", "/db", "HOST", true},
+		{"/services/billing/HOST", "/services/billing", "HOST", true},
+	}
+	for _, tc := range tests {
+		folder, key, absolute := KeyMapping{From: tc.from}.Folder()
+		if folder != tc.folder || key != tc.key || absolute != tc.absolute {
+			t.Errorf("%s: got (%q, %q, %v)", tc.from, folder, key, absolute)
+		}
+	}
 }
