@@ -1,6 +1,8 @@
 package v1
 
 import (
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -57,23 +59,38 @@ func (w *WorkloadIdentityAuth) ExpirationSecondsOrDefault() int64 {
 
 // KeyMapping copies one Vaultic key into the target Secret, optionally under another name.
 type KeyMapping struct {
-	// From is the Vaultic key name, e.g. "DOCKERCONFIGJSON".
+	// From is the Vaultic key name, e.g. "DOCKERCONFIGJSON". A name starting with "/" is a key in
+	// a folder of the environment, e.g. "/db/HOST", whatever Path is.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	From string `json:"from"`
-	// To is the key in the target Secret's data, e.g. ".dockerconfigjson". Defaults to From.
+	// To is the key in the target Secret's data, e.g. ".dockerconfigjson". Defaults to From
+	// without its folder.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
 	// +optional
 	To string `json:"to,omitempty"`
 }
 
-// ToOrDefault returns To, falling back to From.
+// ToOrDefault returns To, falling back to From without its folder ("/db/HOST" gives "HOST").
 func (k KeyMapping) ToOrDefault() string {
 	if k.To != "" {
 		return k.To
 	}
-	return k.From
+	return k.From[strings.LastIndex(k.From, "/")+1:]
+}
+
+// Folder returns the folder of an absolute From ("/db" for "/db/HOST", "/" for "/HOST") and the
+// bare key. ok is false when From is a bare key, which is looked up in the synced set instead.
+func (k KeyMapping) Folder() (folder, key string, ok bool) {
+	if !strings.HasPrefix(k.From, "/") {
+		return "", k.From, false
+	}
+	i := strings.LastIndex(k.From, "/")
+	if i == 0 {
+		return "/", k.From[1:], true
+	}
+	return k.From[:i], k.From[i+1:], true
 }
 
 // VaulticSecretSpec describes which Vaultic environment to sync and where to materialize it.
@@ -92,6 +109,24 @@ type VaulticSecretSpec struct {
 	// Environment slug.
 	// +kubebuilder:validation:MinLength=1
 	Environment string `json:"environment"`
+
+	// Path is the folder of the environment to sync, e.g. "/db". Defaults to the root folder.
+	// Secrets in other folders are not synced unless Recursive is set. Needs a Vaultic server
+	// with folder support.
+	// +kubebuilder:validation:MaxLength=1024
+	// +kubebuilder:validation:Pattern=`^/([^/\s]+(/[^/\s]+)*)?$`
+	// +optional
+	Path string `json:"path,omitempty"`
+
+	// Recursive also syncs every folder below Path. The same key in two folders fails the sync
+	// unless Flatten is "prefix".
+	// +optional
+	Recursive bool `json:"recursive,omitempty"`
+
+	// Flatten "prefix" puts the folder in the key name: HOST in /db becomes DB__HOST.
+	// +kubebuilder:validation:Enum=prefix
+	// +optional
+	Flatten string `json:"flatten,omitempty"`
 
 	// TokenSecretRef points at the Kubernetes Secret holding a Vaultic service token
 	// (read scope is sufficient) — never put the token directly in the spec.
@@ -118,7 +153,7 @@ type VaulticSecretSpec struct {
 	TargetSecretType corev1.SecretType `json:"targetSecretType,omitempty"`
 
 	// Keys, when set, syncs only the listed Vaultic keys, each written under its "to" name.
-	// When unset, every key of the environment is synced under its own name.
+	// When unset, every key of Path is synced under its own name.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=100
 	// +kubebuilder:validation:XValidation:rule="self.all(a, self.exists_one(b, (has(b.to) ? b.to : b.from) == (has(a.to) ? a.to : a.from)))",message="each target key (to, or from when to is unset) must be unique"
