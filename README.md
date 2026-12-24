@@ -9,22 +9,8 @@ generation). Separate Go module outside the pnpm workspace, like `terraform-prov
 
 ## Compatibility
 
-`VaulticSecret` works against any Vaultic server. `VaulticCertificate` requires the full Vaultic
-product's Certificate Manager and a service token created with Certificate Manager access — it
-isn't implemented in the open-source, self-hosted `open-vaultic` server, so every
-`VaulticCertificate` reconcile against `open-vaultic` fails with a 404.
-
-Not sure whether your server is the full Vaultic product or self-hosted `open-vaultic`? Both
-expose an unauthenticated `GET /version`:
-
-```bash
-curl -s "$SERVER_URL/version"
-# {"product":"vaultic","version":"1.4.2"}       -> full Vaultic: both CRDs work
-# {"product":"open-vaultic","version":"0.1.0"}  -> self-hosted OSS: VaulticSecret only
-```
-
-`open-vaultic` is also single-workspace: it only accepts `workspace: default` in the CR spec and
-returns 404 for any other value.
+`VaulticSecret` works on every plan. `VaulticCertificate` needs a workspace on a plan that includes
+Certificate Manager (Team or above) and a service token created with Certificate Manager access.
 
 ## Custom Resources
 
@@ -40,7 +26,7 @@ metadata:
   name: backend-api-production
 spec:
   serverURL: http://vaultic-server.default.svc.cluster.local:4000
-  workspace: acme   # use "default" against a self-hosted open-vaultic server
+  workspace: acme
   project: backend-api
   environment: production
   tokenSecretRef:
